@@ -9,7 +9,15 @@ from social_digest import agent
 from social_digest.config import Config, load_env
 from social_digest.model import LocalModel, parse_json
 from social_digest.pipeline import execute
-from social_digest.providers import Providers, collect, enrich, successful, timestamp
+from social_digest.providers import (
+    ProviderError,
+    Providers,
+    UnbilledProviderError,
+    collect,
+    enrich,
+    successful,
+    timestamp,
+)
 from social_digest.store import BudgetExceeded, Ledger, UncertainRequest, read
 
 
@@ -518,3 +526,139 @@ def test_import_content_change_rejects_stale_cache(config, monkeypatch):
     write(source / "collect.json", collection)
     with pytest.raises(ValueError, match="configuration differs"):
         execute(config, "2026-10-27", "2026-11-03", {}, **kwargs)
+
+
+def test_unbilled_xhs_failure_records_coverage_gap_and_continues(config, monkeypatch):
+    import requests
+
+    from social_digest.providers import TIKHUB, TWITTER
+
+    config.xhs.enabled, config.xhs.queries, config.xhs.max_pages = True, ["Mac AI 工具"], 1
+    config.twitter.max_pages = 1
+    calls = []
+
+    def get(_self, url, **kwargs):
+        calls.append(url)
+        if url.startswith(TWITTER):
+            return Response({"tweets": [tweet()], "has_next_page": False})
+        assert url == TIKHUB + "/search_notes"
+        response = Response(
+            {
+                "detail": {
+                    "code": 400,
+                    "message": (
+                        "Request failed. Please retry. You won't be charged for this request."
+                    ),
+                }
+            }
+        )
+        response.status_code = 400
+        return response
+
+    monkeypatch.setattr(requests.Session, "get", get)
+    monkeypatch.setattr(LocalModel, "score", lambda self, x: {**x, "score": 8, "reason": "x"})
+    monkeypatch.setattr(
+        LocalModel,
+        "evidence",
+        lambda self, x: {
+            "id": x["id"],
+            "url": x["url"],
+            "author": x["author"],
+            "published_at": x["published_at"],
+            "title": "software",
+            "score": 8,
+            "claims": [{"claim": "released", "excerpt": "software", "source": "post"}],
+        },
+    )
+    monkeypatch.setattr(
+        LocalModel, "cluster", lambda self, xs: [{"event": "release", "ids": [x["id"] for x in xs]}]
+    )
+    env = {"TWITTERAPI_API_KEY": "secret", "TIKHUB_API_KEY": "secret"}
+    result = execute(config, "2026-11-02", "2026-11-03", env, dry_run=True)
+    run_dir = Path(result["run_dir"])
+    assert result["items"] == 1
+    assert len(calls) == 2
+    coverage = read(run_dir / "coverage.json")
+    assert len(coverage) == 1
+    assert "Xiaohongshu collection failed" in coverage[0]
+    assert "Twitter only" in coverage[0]
+    payload = read(run_dir / "cards.json")
+    assert any("Xiaohongshu collection failed" in line for line in payload["coverage"])
+
+
+def test_cached_unbilled_xhs_failure_resumes_with_twitter_only(config, monkeypatch):
+    import requests
+
+    from social_digest.providers import TIKHUB, TWITTER
+
+    config.xhs.enabled, config.xhs.queries, config.xhs.max_pages = True, ["Mac AI 工具"], 1
+    config.twitter.max_pages = 1
+    calls = []
+
+    def get(_self, url, **kwargs):
+        calls.append(url)
+        if url.startswith(TWITTER):
+            return Response({"tweets": [tweet()], "has_next_page": False})
+        assert url == TIKHUB + "/search_notes"
+        response = Response(
+            {
+                "detail": {
+                    "code": 400,
+                    "message": (
+                        "Request failed. Please retry. You won't be charged for this request."
+                    ),
+                }
+            }
+        )
+        response.status_code = 400
+        return response
+
+    monkeypatch.setattr(requests.Session, "get", get)
+    env = {"TWITTERAPI_API_KEY": "secret", "TIKHUB_API_KEY": "secret"}
+    # Simulate an existing run whose cached XHS 400 predated partial-source handling.
+    first = execute(config, "2026-11-02", "2026-11-03", env, stage="collect")
+    run_dir = Path(first["run_dir"])
+    (run_dir / "collect.json").unlink()
+    (run_dir / "collect.jsonl").unlink()
+    (run_dir / "coverage.json").unlink()
+    monkeypatch.setattr(
+        requests.Session, "get", lambda *_a, **_kw: pytest.fail("cached response retried")
+    )
+    resumed = execute(config, "2026-11-02", "2026-11-03", env, stage="collect")
+    assert resumed["items"] == 1
+    coverage = read(run_dir / "coverage.json")
+    assert any("Xiaohongshu collection failed" in line for line in coverage)
+
+
+def test_unbilled_xhs_failure_still_fails_when_xhs_is_only_source(config, tmp_path):
+    config.twitter.enabled = False
+    config.xhs.enabled, config.xhs.queries, config.xhs.max_pages = True, ["Mac AI 工具"], 1
+    api = Providers(config, Ledger(tmp_path, 10, 0.2), {"TIKHUB_API_KEY": "secret"})
+    response = Response(
+        {"detail": {"code": 400, "message": "Request failed. You won't be charged."}}
+    )
+    response.status_code = 400
+    api.session.get = lambda *a, **kw: response
+    with pytest.raises(UnbilledProviderError):
+        collect(api, "2026-11-02", "2026-11-03", [])
+
+
+def test_billed_or_auth_xhs_failure_still_fails_collection(config, tmp_path):
+    config.xhs.enabled, config.xhs.queries, config.xhs.max_pages = True, ["Mac AI 工具"], 1
+    config.twitter.max_pages = 1
+    api = Providers(
+        config,
+        Ledger(tmp_path, 10, 0.2),
+        {"TWITTERAPI_API_KEY": "secret", "TIKHUB_API_KEY": "secret"},
+    )
+
+    def get(url, **kwargs):
+        if "twitter" in url:
+            return Response({"tweets": [tweet()], "has_next_page": False})
+        response = Response({"detail": {"code": 403, "message": "forbidden"}})
+        response.status_code = 403
+        return response
+
+    api.session.get = get
+    with pytest.raises(ProviderError, match="HTTP 403"):
+        collect(api, "2026-11-02", "2026-11-03", [])

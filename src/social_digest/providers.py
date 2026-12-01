@@ -17,6 +17,22 @@ class ProviderError(RuntimeError):
     pass
 
 
+class UnbilledProviderError(ProviderError):
+    pass
+
+
+def is_unbilled_tikhub_error(provider: str, body: dict) -> bool:
+    if provider != "xhs" or not isinstance(body, dict):
+        return False
+    if body.get("http_status") != 400:
+        return False
+    detail = body.get("detail")
+    if not isinstance(detail, dict):
+        return False
+    message = str(detail.get("message", "")).lower()
+    return "won't be charged" in message or "not be charged" in message
+
+
 def successful(provider: str, body: dict) -> None:
     if provider == "twitter":
         if body.get("status") == "error" or body.get("error"):
@@ -76,7 +92,13 @@ class Providers:
                 body["http_status"] = response.status_code
             self.ledger.complete(key, body)
             if response.status_code != 200:
+                if is_unbilled_tikhub_error(provider, body):
+                    raise UnbilledProviderError(
+                        f"provider HTTP {response.status_code} (unbilled); response cached"
+                    )
                 raise ProviderError(f"provider HTTP {response.status_code}; response cached")
+        if is_unbilled_tikhub_error(provider, body):
+            raise UnbilledProviderError("cached unbilled provider response is unusable")
         if not isinstance(body, dict) or body.get("invalid_json") or body.get("http_status"):
             raise ProviderError("cached provider response is unusable")
         successful(provider, body)
@@ -141,7 +163,9 @@ def xhs_item(note: dict, raw: str) -> dict | None:
     }
 
 
-def collect(api: Providers, since: str, until: str) -> list[dict]:
+def collect(
+    api: Providers, since: str, until: str, coverage: list[str] | None = None
+) -> list[dict]:
     items = {}
 
     def add(item):
@@ -177,36 +201,52 @@ def collect(api: Providers, since: str, until: str) -> list[dict]:
                     break
                 seen.add(cursor)
     if cfg.xhs.enabled:
-        for query in dict.fromkeys(cfg.xhs.queries):
-            params = {
-                "keyword": query,
-                "page": 1,
-                "sort_type": cfg.xhs.sort,
-                "note_type": "不限",
-                "time_filter": "不限",
-            }
-            seen = set()
-            for _ in range(cfg.xhs.max_pages):
-                body, raw = api.get("xhs", "/search_notes", params)
-                upstream = body["data"]
-                values = upstream["data"].get("items")
-                if not isinstance(values, list):
-                    raise ProviderError("TikHub search response has no items list")
-                for value in values:
-                    if value.get("model_type") == "note":
-                        add(xhs_item(value["note"], raw))
-                page = upstream.get("next_page")
-                if not values or not page or page in seen or page <= params["page"]:
-                    break
-                seen.add(page)
-                if not upstream.get("search_id") or not upstream.get("search_session_id"):
-                    raise ProviderError("TikHub pagination is missing search session identifiers")
+        xhs_before = sum(1 for item in items.values() if item["provider"] == "xhs")
+        try:
+            for query in dict.fromkeys(cfg.xhs.queries):
                 params = {
-                    **params,
-                    "page": page,
-                    "search_id": upstream["search_id"],
-                    "search_session_id": upstream["search_session_id"],
+                    "keyword": query,
+                    "page": 1,
+                    "sort_type": cfg.xhs.sort,
+                    "note_type": "不限",
+                    "time_filter": "不限",
                 }
+                seen = set()
+                for _ in range(cfg.xhs.max_pages):
+                    body, raw = api.get("xhs", "/search_notes", params)
+                    upstream = body["data"]
+                    values = upstream["data"].get("items")
+                    if not isinstance(values, list):
+                        raise ProviderError("TikHub search response has no items list")
+                    for value in values:
+                        if value.get("model_type") == "note":
+                            add(xhs_item(value["note"], raw))
+                    page = upstream.get("next_page")
+                    if not values or not page or page in seen or page <= params["page"]:
+                        break
+                    seen.add(page)
+                    if not upstream.get("search_id") or not upstream.get("search_session_id"):
+                        raise ProviderError(
+                            "TikHub pagination is missing search session identifiers"
+                        )
+                    params = {
+                        **params,
+                        "page": page,
+                        "search_id": upstream["search_id"],
+                        "search_session_id": upstream["search_session_id"],
+                    }
+        except UnbilledProviderError as exc:
+            if not cfg.twitter.enabled:
+                raise
+            xhs_after = sum(1 for item in items.values() if item["provider"] == "xhs")
+            if xhs_after > xhs_before:
+                message = (
+                    f"Xiaohongshu collection stopped early ({exc}); partial XHS coverage retained."
+                )
+            else:
+                message = f"Xiaohongshu collection failed ({exc}); digest covers Twitter only."
+            if coverage is not None and message not in coverage:
+                coverage.append(message)
     return list(items.values())
 
 

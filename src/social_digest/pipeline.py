@@ -9,7 +9,7 @@ from .agent import prompt, synthesize
 from .config import Config
 from .model import LocalModel
 from .note import write_note
-from .providers import Providers, collect, enrich
+from .providers import Providers, UnbilledProviderError, collect, enrich
 from .store import BudgetExceeded, Ledger, fingerprint, jsonl, read, write
 
 STAGES = ("collect", "score", "enrich", "evidence", "cards", "synthesize", "write")
@@ -97,7 +97,8 @@ def _execute(config, directory, since, until, env, stage, dry_run, input_runs, r
 
     def collection():
         if not input_runs:
-            values = collect(api, since, until)
+            values = collect(api, since, until, coverage)
+            write(directory / "coverage.json", coverage)
             return [{**x, "origin_run": str(directory.resolve())} for x in values]
         values = {}
         for _, source_items in imported:
@@ -128,6 +129,11 @@ def _execute(config, directory, since, until, env, stage, dry_run, input_runs, r
                 values.append(enrich(api, item, config.comments))
             except BudgetExceeded:
                 message = "Enrichment stopped at provider budget; search text retained."
+                if message not in coverage:
+                    coverage.append(message)
+                values.append(item)
+            except UnbilledProviderError as exc:
+                message = f"Enrichment skipped for {item['id']} ({exc}); search text retained."
                 if message not in coverage:
                     coverage.append(message)
                 values.append(item)

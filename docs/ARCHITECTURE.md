@@ -21,7 +21,10 @@ fails again without making another request. No provider HTTP retry is implicit.
 Pagination, query count, watchlist size, and global request/cost limits bound
 collection. Enrichment selects only top relevant items; exhausted enrichment
 budgets retain search text and record the gap. Collection failure is explicit
-and cannot silently become a complete digest.
+and cannot silently become a complete digest. When both Twitter and XHS are
+enabled and TikHub returns an explicitly unbilled HTTP 400 failure, collection
+records the coverage gap in `coverage.json` and continues with Twitter; single-source,
+billed, auth, or budget failures still stop collection.
 
 The ledger reports reservations rather than a provider billing statement.
 Twitter pages reserve a configurable upper allowance because returned counts
