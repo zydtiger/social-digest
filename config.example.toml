@@ -35,8 +35,6 @@ sort = "time_descending"
 [budget]
 max_requests = 10
 max_cost_usd = 0.15
-# Conservative reservation for variable-sized Twitter result pages.
-twitter_page_reserve = 100
 
 [agent]
 # Optional executable argv. It reads stdin and returns Markdown on stdout.

@@ -22,13 +22,14 @@ Pagination, query count, watchlist size, and global request/cost limits bound
 collection. Enrichment selects only top relevant items; exhausted enrichment
 budgets retain search text and record the gap. Collection failure is explicit
 and cannot silently become a complete digest. When both Twitter and XHS are
-enabled and TikHub returns an explicitly unbilled HTTP 400 failure, collection
-records the coverage gap in `coverage.json` and continues with Twitter; single-source,
-billed, auth, or budget failures still stop collection.
+enabled and TikHub returns an explicitly unbilled HTTP 400 failure for one
+source, collection records the coverage gap in `coverage.json` and continues
+with the surviving source; single-source, two-source failure, billed, auth, or
+budget failures still stop collection.
 
-The ledger reports reservations rather than a provider billing statement.
-Twitter pages reserve a configurable upper allowance because returned counts
-vary. The configured allowance is an assumption, not a server-side response cap.
+The ledger reports per-endpoint reservations rather than a provider billing
+statement ($0.005 per TikHub Twitter search page, $0.001 per Twitter detail or
+comments request, and $0.01 per TikHub Xiaohongshu request).
 
 ## Evidence boundary
 
@@ -78,9 +79,13 @@ existing output note. Standalone Markdown output has no notification metadata.
 
 ## Provider contracts
 
-- [TwitterAPI.io search](https://docs.twitterapi.io/api-reference/endpoint/tweet_advanced_search)
-  uses `query`, `queryType`, and cursor pagination; `from:` constrains watchlists.
-- [TikHub search](https://docs.tikhub.io/420136398e0) uses page and search session
-  identifiers. Search timestamps enforce the requested UTC window locally.
-- [TikHub comments](https://docs.tikhub.io/420136394e0) and note detail are fetched
-  for selected items only. HTTP success does not override upstream failure codes.
+- TikHub Twitter Web API (`/api/v1/twitter/web/fetch_search_timeline`,
+  `fetch_tweet_detail`, `fetch_post_comments`) uses `keyword`, `search_type`,
+  and cursor pagination with `TIKHUB_API_KEY`; `from:` constrains watchlists and
+  top-level `OR` queries are grouped without double-wrapping existing groups.
+- [TikHub Xiaohongshu search](https://docs.tikhub.io/420136398e0) uses page and
+  search session identifiers. Search timestamps enforce the requested UTC window
+  locally across both sources.
+- [TikHub Xiaohongshu comments](https://docs.tikhub.io/420136394e0) and note/tweet
+  detail are fetched for selected items only. HTTP success does not override
+  upstream failure codes.

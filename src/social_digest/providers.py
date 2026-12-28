@@ -9,8 +9,15 @@ import requests
 from .config import Config
 from .store import Ledger, fingerprint
 
-TWITTER = "https://api.twitterapi.io"
+TWITTER = "https://api.tikhub.io/api/v1/twitter/web"
 TIKHUB = "https://api.tikhub.io/api/v1/xiaohongshu/app_v2"
+
+TWITTER_ENDPOINT_MICRO = {
+    "/fetch_search_timeline": 5000,
+    "/fetch_tweet_detail": 1000,
+    "/fetch_post_comments": 1000,
+}
+XHS_ENDPOINT_MICRO = 10000
 
 
 class ProviderError(RuntimeError):
@@ -22,7 +29,7 @@ class UnbilledProviderError(ProviderError):
 
 
 def is_unbilled_tikhub_error(provider: str, body: dict) -> bool:
-    if provider != "xhs" or not isinstance(body, dict):
+    if provider not in {"twitter", "xhs"} or not isinstance(body, dict):
         return False
     if body.get("http_status") != 400:
         return False
@@ -34,17 +41,41 @@ def is_unbilled_tikhub_error(provider: str, body: dict) -> bool:
 
 
 def successful(provider: str, body: dict) -> None:
-    if provider == "twitter":
-        if body.get("status") == "error" or body.get("error"):
-            raise ProviderError("TwitterAPI.io returned an API error; inspect private raw artifact")
-        return
-    upstream = body.get("data", {})
+    upstream = body.get("data")
     if body.get("code") != 200 or not isinstance(upstream, dict):
         raise ProviderError("TikHub returned an API error; inspect private raw artifact")
+    if provider == "twitter":
+        if upstream.get("status") == "error" or upstream.get("error"):
+            raise ProviderError("TikHub Twitter upstream failure; inspect private raw artifact")
+        return
     if upstream.get("success") is False or upstream.get("code", 0) not in (0, 200):
         raise ProviderError("TikHub upstream failure; inspect private raw artifact")
     if "data" not in upstream:
         raise ProviderError("TikHub response is missing upstream data")
+
+
+def group_query(query: str) -> str:
+    """Wrap bare top-level OR queries in parentheses without double-wrapping grouped queries."""
+    stripped = query.strip()
+    depth = 0
+    tokens = []
+    current = []
+    for ch in stripped:
+        if ch == "(":
+            depth += 1
+            current.append(ch)
+        elif ch == ")":
+            depth = max(0, depth - 1)
+            current.append(ch)
+        elif ch.isspace() and depth == 0:
+            if current:
+                tokens.append("".join(current))
+                current = []
+        else:
+            current.append(ch)
+    if current:
+        tokens.append("".join(current))
+    return f"({stripped})" if "OR" in tokens else stripped
 
 
 class Providers:
@@ -56,19 +87,16 @@ class Providers:
         key = fingerprint([provider, endpoint, params])
         body = self.ledger.cached(key)
         if body is None:
-            variable = "TWITTERAPI_API_KEY" if provider == "twitter" else "TIKHUB_API_KEY"
-            secret = self.env.get(variable)
+            secret = self.env.get("TIKHUB_API_KEY")
             if not secret:
-                raise ProviderError(f"missing {variable}")
+                raise ProviderError("missing TIKHUB_API_KEY")
             micro = (
-                self.config.budget.twitter_page_reserve * 150 if provider == "twitter" else 10000
+                TWITTER_ENDPOINT_MICRO.get(endpoint, 5000)
+                if provider == "twitter"
+                else XHS_ENDPOINT_MICRO
             )
             self.ledger.reserve(key, provider, micro)
-            headers = (
-                {"X-API-Key": secret}
-                if provider == "twitter"
-                else {"Authorization": f"Bearer {secret}"}
-            )
+            headers = {"Authorization": f"Bearer {secret}"}
             base = TWITTER if provider == "twitter" else TIKHUB
             try:
                 response = self.session.get(
@@ -123,20 +151,27 @@ def timestamp(value) -> str | None:
 
 
 def twitter_item(tweet: dict, raw: str) -> dict | None:
-    identifier = str(tweet.get("id", ""))
+    identifier = str(tweet.get("tweet_id") or tweet.get("id") or "")
     if not identifier:
         return None
+    author = str(tweet.get("screen_name") or "")
+    if not author and isinstance(tweet.get("author"), dict):
+        author = str(tweet["author"].get("screen_name") or tweet["author"].get("userName") or "")
     return {
         "id": f"twitter:{identifier}",
         "provider": "twitter",
         "source_id": identifier,
         "url": f"https://x.com/i/status/{identifier}",
-        "author": tweet.get("author", {}).get("userName", ""),
-        "published_at": timestamp(tweet.get("createdAt")),
+        "author": author,
+        "published_at": timestamp(tweet.get("created_at") or tweet.get("createdAt")),
         "text": str(tweet.get("text", "")),
         "kind": "tweet",
         "raw": [raw],
-        "metrics": {k: tweet.get(k, 0) for k in ("likeCount", "retweetCount", "replyCount")},
+        "metrics": {
+            "likeCount": tweet.get("favorites", tweet.get("likes", tweet.get("likeCount", 0))),
+            "retweetCount": tweet.get("retweets", tweet.get("retweetCount", 0)),
+            "replyCount": tweet.get("replies", tweet.get("replyCount", 0)),
+        },
     }
 
 
@@ -177,29 +212,50 @@ def collect(
                 items[item["id"]] = item
 
     cfg = api.config
+    twitter_unbilled_exc: UnbilledProviderError | None = None
     if cfg.twitter.enabled:
-        queries = cfg.twitter.queries + [f"from:{name}" for name in cfg.twitter.watchlist]
-        for query in dict.fromkeys(queries):
-            cursor = ""
-            seen = set()
-            for _ in range(cfg.twitter.max_pages):
-                body, raw = api.get(
-                    "twitter",
-                    "/twitter/tweet/advanced_search",
-                    {
-                        "query": f"({query}) since:{since} until:{until}",
-                        "queryType": cfg.twitter.sort,
-                        "cursor": cursor,
-                    },
+        twitter_before = sum(1 for item in items.values() if item["provider"] == "twitter")
+        try:
+            queries = cfg.twitter.queries + [f"from:{name}" for name in cfg.twitter.watchlist]
+            for query in dict.fromkeys(queries):
+                cursor = ""
+                seen = set()
+                keyword = f"{group_query(query)} since:{since} until:{until}"
+                for _ in range(cfg.twitter.max_pages):
+                    params = {"keyword": keyword, "search_type": cfg.twitter.sort}
+                    if cursor:
+                        params["cursor"] = cursor
+                    body, raw = api.get("twitter", "/fetch_search_timeline", params)
+                    upstream = body["data"]
+                    timeline = upstream.get("timeline")
+                    if not isinstance(timeline, list):
+                        raise ProviderError("TikHub Twitter search response has no timeline list")
+                    for tweet in timeline:
+                        if isinstance(tweet, dict):
+                            add(twitter_item(tweet, raw))
+                    next_cursor = str(upstream.get("next_cursor") or "")
+                    if (
+                        not timeline
+                        or not next_cursor
+                        or next_cursor == cursor
+                        or next_cursor in seen
+                    ):
+                        break
+                    seen.add(next_cursor)
+                    cursor = next_cursor
+        except UnbilledProviderError as exc:
+            if not cfg.xhs.enabled:
+                raise
+            twitter_unbilled_exc = exc
+            twitter_after = sum(1 for item in items.values() if item["provider"] == "twitter")
+            if twitter_after > twitter_before:
+                message = (
+                    f"Twitter collection stopped early ({exc}); partial Twitter coverage retained."
                 )
-                if not isinstance(body.get("tweets"), list):
-                    raise ProviderError("Twitter search response has no tweets list")
-                for tweet in body["tweets"]:
-                    add(twitter_item(tweet, raw))
-                cursor = body.get("next_cursor", "")
-                if not body.get("has_next_page") or not cursor or cursor in seen:
-                    break
-                seen.add(cursor)
+            else:
+                message = f"Twitter collection failed ({exc}); digest covers Xiaohongshu only."
+            if coverage is not None and message not in coverage:
+                coverage.append(message)
     if cfg.xhs.enabled:
         xhs_before = sum(1 for item in items.values() if item["provider"] == "xhs")
         try:
@@ -236,7 +292,10 @@ def collect(
                         "search_session_id": upstream["search_session_id"],
                     }
         except UnbilledProviderError as exc:
-            if not cfg.twitter.enabled:
+            if not cfg.twitter.enabled or (
+                twitter_unbilled_exc is not None
+                and not any(item["provider"] == "twitter" for item in items.values())
+            ):
                 raise
             xhs_after = sum(1 for item in items.values() if item["provider"] == "xhs")
             if xhs_after > xhs_before:
@@ -253,23 +312,28 @@ def collect(
 def enrich(api: Providers, item: dict, comments: bool) -> dict:
     result = dict(item)
     if item["provider"] == "twitter":
-        body, raw = api.get("twitter", "/twitter/tweets", {"tweet_ids": item["source_id"]})
-        tweets = body.get("tweets", [])
-        matches = [x for x in tweets if str(x.get("id")) == item["source_id"]]
-        if not matches:
-            raise ProviderError("Twitter detail did not return the requested tweet")
-        result["text"] = str(matches[0].get("text", item["text"]))
+        body, raw = api.get("twitter", "/fetch_tweet_detail", {"tweet_id": item["source_id"]})
+        detail = body["data"]
+        returned_id = str(detail.get("id") or detail.get("tweet_id") or "")
+        if returned_id != item["source_id"]:
+            raise ProviderError("TikHub Twitter detail did not return the requested tweet")
+        full_text = str(detail.get("text") or detail.get("display_text") or "").strip()
+        if not full_text:
+            raise ProviderError("TikHub Twitter detail response has no tweet text")
+        result["text"] = full_text
         result["raw"] = [*item["raw"], raw]
-        # Replies are searched only for selected items, using the same bounded search endpoint.
         if comments:
-            body, raw = api.get(
-                "twitter",
-                "/twitter/tweet/advanced_search",
-                {"query": f"conversation_id:{item['source_id']}", "queryType": "Top", "cursor": ""},
-            )
+            body, raw = api.get("twitter", "/fetch_post_comments", {"tweet_id": item["source_id"]})
+            thread = body["data"].get("thread")
+            if not isinstance(thread, list):
+                raise ProviderError("TikHub Twitter comments response has no thread list")
             result["comments"] = [
-                {"id": str(x.get("id", "")), "text": str(x.get("text", ""))}
-                for x in body.get("tweets", [])[:20]
+                {
+                    "id": str(x.get("id") or x.get("tweet_id") or ""),
+                    "text": str(x.get("text") or x.get("display_text") or ""),
+                }
+                for x in thread[:20]
+                if isinstance(x, dict)
             ]
             result["raw"].append(raw)
     else:

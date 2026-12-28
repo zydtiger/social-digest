@@ -38,7 +38,6 @@ class XHSSource(Source):
 class Budget(Settings):
     max_requests: int = Field(default=20, ge=0, le=1000)
     max_cost_usd: float = Field(default=0.20, ge=0, le=100, allow_inf_nan=False)
-    twitter_page_reserve: int = Field(default=100, ge=20, le=1000)
 
 
 class Agent(Settings):

@@ -35,7 +35,6 @@ variables take priority. Create it with mode 0600, for example using
 `install -m 600 /dev/null ~/.config/social-digest/env`, then edit it:
 
 ```text
-TWITTERAPI_API_KEY=YOUR_TWITTERAPI_IO_KEY
 TIKHUB_API_KEY=YOUR_TIKHUB_KEY
 ```
 
@@ -104,8 +103,9 @@ The run directory contains raw responses, normalized JSONL, model checkpoints,
 verified excerpts with source offsets, event groups, `cards.json`, a paid-request
 ledger, `digest.md`, and the note's `write.json` checkpoint. The final JSON line
 reports both `digest` and exported `note` paths, plus reserved
-provider cost. Reservations use $0.00015 per Twitter tweet, with a conservative
-configurable page allowance, and $0.01 per TikHub request. Failed or uncertain
+provider cost. Reservations use TikHub's per-endpoint prices ($0.005 per Twitter
+search page, $0.001 per Twitter detail or comments request, and $0.01 per
+Xiaohongshu request). Failed or uncertain
 requests retain their reservation. Final-agent costs are governed by the chosen
 agent command; it is invoked only once after cards are complete.
 An empty verified-card set stops before paid synthesis.

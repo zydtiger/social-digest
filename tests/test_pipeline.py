@@ -15,6 +15,7 @@ from social_digest.providers import (
     UnbilledProviderError,
     collect,
     enrich,
+    group_query,
     successful,
     timestamp,
 )
@@ -40,7 +41,15 @@ def config(tmp_path):
 
 
 def tweet(identifier="1", text="Useful new software release"):
-    return {"id": identifier, "text": text, "createdAt": "2026-11-02T01:00:00Z"}
+    return {
+        "tweet_id": identifier,
+        "screen_name": "example_author",
+        "text": text,
+        "created_at": "Mon Nov 02 01:00:00 +0000 2026",
+        "favorites": 12,
+        "retweets": 3,
+        "replies": 1,
+    }
 
 
 class Response:
@@ -69,10 +78,10 @@ def test_ledger_crash_boundaries(tmp_path):
 
 def test_cost_cap_precedes_dispatch(config, tmp_path):
     config.budget.max_cost_usd = 0.001
-    api = Providers(config, Ledger(tmp_path, 10, 0.001), {"TWITTERAPI_API_KEY": "secret"})
+    api = Providers(config, Ledger(tmp_path, 10, 0.001), {"TIKHUB_API_KEY": "secret"})
     api.session.get = lambda *a, **kw: pytest.fail("request dispatched above budget")
     with pytest.raises(BudgetExceeded):
-        api.get("twitter", "/twitter/tweet/advanced_search", {"query": "test"})
+        api.get("twitter", "/fetch_search_timeline", {"keyword": "test"})
 
 
 def test_provider_cached_on_success_and_failure(config, tmp_path):
@@ -99,20 +108,123 @@ def test_collect_pagination_dedup_dates(config):
             self.config, self.calls = config, []
 
         def get(self, provider, endpoint, params):
+            assert endpoint == "/fetch_search_timeline"
             self.calls.append(params)
-            outside = {**tweet("old"), "createdAt": "2026-10-30T00:00:00Z"}
+            outside = {**tweet("old"), "created_at": "Fri Oct 30 00:00:00 +0000 2026"}
             return {
-                "tweets": [tweet(), outside],
-                "has_next_page": True,
-                "next_cursor": "next",
+                "code": 200,
+                "data": {
+                    "timeline": [tweet(), outside],
+                    "next_cursor": "next",
+                },
             }, "raw/test.json"
 
     api = API()
     values = collect(api, "2026-11-02", "2026-11-03")
     assert [x["id"] for x in values] == ["twitter:1"]
+    assert values[0]["author"] == "example_author"
+    assert values[0]["metrics"] == {"likeCount": 12, "retweetCount": 3, "replyCount": 1}
     assert len(api.calls) == 2
+    assert "cursor" not in api.calls[0]
     assert api.calls[1]["cursor"] == "next"
-    assert "since:2026-11-02 until:2026-11-03" in api.calls[0]["query"]
+    assert "since:2026-11-02 until:2026-11-03" in api.calls[0]["keyword"]
+
+
+def test_group_query_avoids_double_wrapping_existing_groups():
+    assert group_query("OpenAI OR Anthropic") == "(OpenAI OR Anthropic)"
+    assert (
+        group_query("(OpenAI OR Anthropic OR NVIDIA) (release OR launch)")
+        == "(OpenAI OR Anthropic OR NVIDIA) (release OR launch)"
+    )
+    assert group_query("from:alice") == "from:alice"
+
+
+def test_twitter_detail_and_comments_enrichment():
+    calls = []
+
+    class API:
+        def get(self, provider, endpoint, params):
+            calls.append((provider, endpoint, params))
+            if endpoint == "/fetch_tweet_detail":
+                return {
+                    "code": 200,
+                    "data": {"id": "1", "text": "Full expanded tweet text"},
+                }, "detail.json"
+            assert endpoint == "/fetch_post_comments"
+            return {
+                "code": 200,
+                "data": {
+                    "id": "1",
+                    "thread": [{"id": "c1", "text": "First reply", "display_text": "First"}],
+                },
+            }, "comments.json"
+
+    value = enrich(
+        API(),
+        {
+            "provider": "twitter",
+            "source_id": "1",
+            "kind": "tweet",
+            "text": "Truncated",
+            "raw": ["search.json"],
+        },
+        True,
+    )
+    assert value["text"] == "Full expanded tweet text"
+    assert value["comments"] == [{"id": "c1", "text": "First reply"}]
+    assert value["raw"] == ["search.json", "detail.json", "comments.json"]
+    assert [c[1] for c in calls] == ["/fetch_tweet_detail", "/fetch_post_comments"]
+
+
+def test_unbilled_twitter_failure_records_coverage_gap_and_continues_with_xhs(config, monkeypatch):
+    import requests
+
+    from social_digest.providers import TIKHUB, TWITTER
+
+    config.xhs.enabled, config.xhs.queries, config.xhs.max_pages = True, ["Mac AI 工具"], 1
+    config.twitter.max_pages = 1
+
+    def get(_self, url, **kwargs):
+        if url.startswith(TWITTER):
+            response = Response(
+                {"detail": {"code": 400, "message": "Temporary failure. You won't be charged."}}
+            )
+            response.status_code = 400
+            return response
+        assert url == TIKHUB + "/search_notes"
+        return Response(
+            {
+                "code": 200,
+                "data": {
+                    "code": 0,
+                    "success": True,
+                    "data": {
+                        "items": [
+                            {
+                                "model_type": "note",
+                                "note": {
+                                    "id": "n1",
+                                    "title": "Mac AI",
+                                    "desc": "Useful tool",
+                                    "type": "normal",
+                                    "timestamp": 1793581200,
+                                },
+                            }
+                        ]
+                    },
+                },
+            }
+        )
+
+    monkeypatch.setattr(requests.Session, "get", get)
+    result = execute(
+        config, "2026-11-01", "2026-11-03", {"TIKHUB_API_KEY": "secret"}, stage="collect"
+    )
+    assert result["items"] == 1
+    coverage = read(Path(result["run_dir"]) / "coverage.json")
+    assert any(
+        "Twitter collection failed" in line and "Xiaohongshu only" in line for line in coverage
+    )
 
 
 def test_xhs_pagination_session_and_shape(config):
@@ -410,14 +522,16 @@ def test_partial_collection_resume_with_raised_cap(config, monkeypatch):
     config.budget.max_requests = 1
 
     def get(_self, url, **kwargs):
-        assert url == TWITTER + "/twitter/tweet/advanced_search"
-        cursor = kwargs["params"]["cursor"]
+        assert url == TWITTER + "/fetch_search_timeline"
+        cursor = kwargs["params"].get("cursor", "")
         calls.append(cursor)
         return Response(
             {
-                "tweets": [tweet("2" if cursor else "1")],
-                "has_next_page": not cursor,
-                "next_cursor": "page2",
+                "code": 200,
+                "data": {
+                    "timeline": [tweet("2" if cursor else "1")],
+                    "next_cursor": "" if cursor else "page2",
+                },
             }
         )
 
@@ -425,16 +539,15 @@ def test_partial_collection_resume_with_raised_cap(config, monkeypatch):
 
     monkeypatch.setattr(requests.Session, "get", get)
     with pytest.raises(BudgetExceeded):
-        execute(
-            config, "2026-11-02", "2026-11-03", {"TWITTERAPI_API_KEY": "secret"}, stage="collect"
-        )
+        execute(config, "2026-11-02", "2026-11-03", {"TIKHUB_API_KEY": "secret"}, stage="collect")
     config.budget.max_requests = 2
     result = execute(
-        config, "2026-11-02", "2026-11-03", {"TWITTERAPI_API_KEY": "secret"}, stage="collect"
+        config, "2026-11-02", "2026-11-03", {"TIKHUB_API_KEY": "secret"}, stage="collect"
     )
     assert calls == ["", "page2"]
     assert result["items"] == 2
     assert result["requests"] == 2
+    assert result["reserved_cost_usd"] == 0.01
 
 
 def test_final_payload_byte_accounting(config, monkeypatch):
@@ -456,15 +569,15 @@ def test_atomic_identical_writes_are_thread_safe(tmp_path):
 
 
 def test_http_error_is_cached_as_failure(config, tmp_path):
-    api = Providers(config, Ledger(tmp_path, 10, 0.2), {"TWITTERAPI_API_KEY": "secret"})
+    api = Providers(config, Ledger(tmp_path, 10, 0.2), {"TIKHUB_API_KEY": "secret"})
     response = Response({"message": "denied"})
     response.status_code = 403
     api.session.get = lambda *a, **kw: response
     with pytest.raises(RuntimeError, match="HTTP 403"):
-        api.get("twitter", "/twitter/tweets", {"tweet_ids": "1"})
+        api.get("twitter", "/fetch_tweet_detail", {"tweet_id": "1"})
     api.session.get = lambda *a, **kw: pytest.fail("cached denial retried")
     with pytest.raises(RuntimeError, match="unusable"):
-        api.get("twitter", "/twitter/tweets", {"tweet_ids": "1"})
+        api.get("twitter", "/fetch_tweet_detail", {"tweet_id": "1"})
 
 
 def test_resume_repairs_missing_jsonl_without_fetch(config, monkeypatch):
@@ -540,7 +653,7 @@ def test_unbilled_xhs_failure_records_coverage_gap_and_continues(config, monkeyp
     def get(_self, url, **kwargs):
         calls.append(url)
         if url.startswith(TWITTER):
-            return Response({"tweets": [tweet()], "has_next_page": False})
+            return Response({"code": 200, "data": {"timeline": [tweet()], "next_cursor": ""}})
         assert url == TIKHUB + "/search_notes"
         response = Response(
             {
@@ -573,7 +686,7 @@ def test_unbilled_xhs_failure_records_coverage_gap_and_continues(config, monkeyp
     monkeypatch.setattr(
         LocalModel, "cluster", lambda self, xs: [{"event": "release", "ids": [x["id"] for x in xs]}]
     )
-    env = {"TWITTERAPI_API_KEY": "secret", "TIKHUB_API_KEY": "secret"}
+    env = {"TIKHUB_API_KEY": "secret"}
     result = execute(config, "2026-11-02", "2026-11-03", env, dry_run=True)
     run_dir = Path(result["run_dir"])
     assert result["items"] == 1
@@ -598,7 +711,7 @@ def test_cached_unbilled_xhs_failure_resumes_with_twitter_only(config, monkeypat
     def get(_self, url, **kwargs):
         calls.append(url)
         if url.startswith(TWITTER):
-            return Response({"tweets": [tweet()], "has_next_page": False})
+            return Response({"code": 200, "data": {"timeline": [tweet()], "next_cursor": ""}})
         assert url == TIKHUB + "/search_notes"
         response = Response(
             {
@@ -614,7 +727,7 @@ def test_cached_unbilled_xhs_failure_resumes_with_twitter_only(config, monkeypat
         return response
 
     monkeypatch.setattr(requests.Session, "get", get)
-    env = {"TWITTERAPI_API_KEY": "secret", "TIKHUB_API_KEY": "secret"}
+    env = {"TIKHUB_API_KEY": "secret"}
     # Simulate an existing run whose cached XHS 400 predated partial-source handling.
     first = execute(config, "2026-11-02", "2026-11-03", env, stage="collect")
     run_dir = Path(first["run_dir"])
@@ -649,12 +762,12 @@ def test_billed_or_auth_xhs_failure_still_fails_collection(config, tmp_path):
     api = Providers(
         config,
         Ledger(tmp_path, 10, 0.2),
-        {"TWITTERAPI_API_KEY": "secret", "TIKHUB_API_KEY": "secret"},
+        {"TIKHUB_API_KEY": "secret"},
     )
 
     def get(url, **kwargs):
         if "twitter" in url:
-            return Response({"tweets": [tweet()], "has_next_page": False})
+            return Response({"code": 200, "data": {"timeline": [tweet()], "next_cursor": ""}})
         response = Response({"detail": {"code": 403, "message": "forbidden"}})
         response.status_code = 403
         return response
